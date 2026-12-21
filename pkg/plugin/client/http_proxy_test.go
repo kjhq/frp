@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -104,4 +106,45 @@ func TestHTTPProxyHandleFragmentedConnectMethod(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for echo server")
 	}
+}
+
+func TestHTTPProxyForwardsStreamedResponseImmediately(t *testing.T) {
+	require := require.New(t)
+
+	const event = "data: hello\n\n"
+	release := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, event)
+		w.(http.Flusher).Flush()
+		// Keep the response open, the event must reach the client before it ends.
+		<-release
+	}))
+	defer backend.Close()
+	defer close(release)
+
+	p, err := NewHTTPProxyPlugin(PluginContext{}, &v1.HTTPProxyPluginOptions{})
+	require.NoError(err)
+	defer p.Close()
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	go p.Handle(context.Background(), &ConnectionInfo{
+		Conn:           serverConn,
+		UnderlyingConn: serverConn,
+	})
+
+	require.NoError(clientConn.SetDeadline(time.Now().Add(5 * time.Second)))
+	_, err = fmt.Fprintf(clientConn, "GET %s/ HTTP/1.1\r\nHost: %s\r\n\r\n", backend.URL, backend.Listener.Addr())
+	require.NoError(err)
+
+	resp, err := http.ReadResponse(bufio.NewReader(clientConn), nil)
+	require.NoError(err, "response header was not forwarded while the response is still open")
+	defer resp.Body.Close()
+	require.Equal(http.StatusOK, resp.StatusCode)
+
+	got := make([]byte, len(event))
+	_, err = io.ReadFull(resp.Body, got)
+	require.NoError(err)
+	require.Equal(event, string(got))
 }

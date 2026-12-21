@@ -129,7 +129,15 @@ func (hp *HTTPProxy) HTTPHandler(rw http.ResponseWriter, req *http.Request) {
 	copyHeaders(rw.Header(), resp.Header)
 	rw.WriteHeader(resp.StatusCode)
 
-	_, err = io.Copy(rw, resp.Body)
+	var dst io.Writer = rw
+	if resp.ContentLength == -1 {
+		// The response may be an endless stream, e.g. server-sent events, so
+		// forward the header and each chunk without waiting for the buffer to fill.
+		fw := &flushWriter{w: rw, rc: http.NewResponseController(rw)}
+		_ = fw.rc.Flush()
+		dst = fw
+	}
+	_, err = io.Copy(dst, resp.Body)
 	if err != nil && err != io.EOF {
 		return
 	}
@@ -188,6 +196,20 @@ func (hp *HTTPProxy) handleConnectReq(req *http.Request, rwc io.ReadWriteCloser)
 	_, _ = rwc.Write([]byte("HTTP/1.1 200 OK\r\n\r\n"))
 
 	libio.Join(remote, rwc)
+}
+
+// flushWriter flushes the response after every write.
+type flushWriter struct {
+	w  io.Writer
+	rc *http.ResponseController
+}
+
+func (fw *flushWriter) Write(p []byte) (int, error) {
+	n, err := fw.w.Write(p)
+	if err != nil {
+		return n, err
+	}
+	return n, fw.rc.Flush()
 }
 
 func copyHeaders(dst, src http.Header) {
